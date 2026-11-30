@@ -12,6 +12,15 @@ const interval = 30_000;
 const snapshotPath = process.env.MAPS_SNAPSHOT_PATH ?? './maps-snapshot.json';
 let latest;
 let interactiveQuote = false;
+let retryAt = 0;
+let consecutiveLimits = 0;
+
+function applyRateLimit(header) {
+  const now = Date.now();
+  const advertised = /^\d+$/.test(header ?? '') ? Number(header) * 1000 : Date.parse(header) - now;
+  const fallback = Math.min(60 * 60_000, 5 * 60_000 * 2 ** Math.min(consecutiveLimits++, 4));
+  retryAt = Math.max(retryAt, now + Math.max(fallback, advertised || 0));
+}
 try {
   const saved = JSON.parse(await readFile(snapshotPath, 'utf8'));
   if (Number.isFinite(saved.price) && saved.price > 0 && Number.isFinite(saved.at)) latest = saved;
@@ -28,6 +37,7 @@ async function quote(lat, lon, target) {
     });
     page = await browser.newPage({locale:'ru-RU'});
     const navigation = await page.goto(route.href, {waitUntil:'domcontentloaded', timeout:15000});
+    if (navigation?.status() === 429) applyRateLimit(await navigation.headerValue('retry-after'));
     if (navigation && !navigation.ok()) throw new Error('Maps HTTP ' + navigation.status());
     const amount = page.getByText(/^\s*[~≈]\s*[\d\s]+₽\s*$/u);
     await amount.first().waitFor({timeout:15000});
@@ -35,6 +45,7 @@ async function quote(lat, lon, target) {
     if (amounts.length !== 1) throw new Error('Карты не показали однозначную цену');
     const price = Number(amounts[0].replace(/[^0-9]/g,''));
     if (!Number.isInteger(price) || price < 1 || price > 100000) throw new Error('Некорректная цена из Карт');
+    consecutiveLimits = 0;
     return {price, tariff:null, at:Date.now()/1000};
   } catch (error) {
     if (page) {
@@ -51,6 +62,7 @@ async function quote(lat, lon, target) {
 async function refresh() {
   const started = Date.now();
   try {
+    if (started < retryAt) return;
     const sample = await quote(...origin, destination);
     await writeFile(snapshotPath + '.tmp', JSON.stringify(sample), {mode:0o600});
     await rename(snapshotPath + '.tmp', snapshotPath);
@@ -58,7 +70,7 @@ async function refresh() {
   } catch (error) {
     console.error('Maps sample failed:', error.message);
   } finally {
-    setTimeout(refresh, Math.max(0, interval - (Date.now() - started)));
+    setTimeout(refresh, Math.max(0, started + interval - Date.now(), retryAt - Date.now()));
   }
 }
 
@@ -76,6 +88,10 @@ createServer(async (request, response) => {
   if (!(lat >= 56.5 && lat <= 57.15 && lon >= 60.1 && lon <= 61.1)) return send(400, {});
   if (Math.abs(lat - origin[0]) < 0.00001 && Math.abs(lon - origin[1]) < 0.00001) {
     return latest ? send(200, latest) : send(503, {error:'Ожидаем первый замер'});
+  }
+  if (Date.now() < retryAt) {
+    response.setHeader('Retry-After', String(Math.ceil((retryAt - Date.now()) / 1000)));
+    return send(503, {error:'Яндекс Карты временно ограничили запросы'});
   }
   if (interactiveQuote) return send(429, {});
   interactiveQuote = true;
