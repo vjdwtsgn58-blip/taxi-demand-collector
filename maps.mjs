@@ -50,12 +50,16 @@ async function quote(lat, lon, target) {
   } catch (error) {
     if (page) {
       const title = await page.title().catch(() => '');
-      const path = new URL(page.url()).pathname;
+      const path = (() => { try { return new URL(page.url()).pathname; } catch { return ''; } })();
       console.error('Maps quote missing', {title, path});
     }
     throw error;
   } finally {
-    await page?.close();
+    try {
+      await page?.close();
+    } catch (cleanupError) {
+      console.warn('Maps page cleanup failed:', cleanupError.message);
+    }
   }
 }
 
