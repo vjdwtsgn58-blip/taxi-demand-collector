@@ -5,13 +5,37 @@ import { readFile, rename, writeFile } from 'node:fs/promises';
 
 const token = process.env.MAPS_COLLECTOR_TOKEN;
 if (!token) throw new Error('Set MAPS_COLLECTOR_TOKEN');
-const browser = await chromium.launch();
+let browserPromise;
+async function getBrowser() {
+  if (!browserPromise) {
+    const pending = chromium.launch();
+    browserPromise = pending;
+    try {
+      const browser = await pending;
+      browser.once('disconnected', () => {
+        if (browserPromise === pending) browserPromise = undefined;
+      });
+    } catch (error) {
+      if (browserPromise === pending) browserPromise = undefined;
+      throw error;
+    }
+  }
+  const pending = browserPromise;
+  if (!pending) throw new Error('Maps browser disconnected during launch');
+  const browser = await pending;
+  if (!browser.isConnected()) {
+    if (browserPromise === pending) browserPromise = undefined;
+    throw new Error('Maps browser disconnected; next scheduled attempt will relaunch');
+  }
+  return browser;
+}
 const origin = [56.834107, 60.522501];
 const destination = [56.837238, 60.597888];
 const interval = 30_000;
 const snapshotPath = process.env.MAPS_SNAPSHOT_PATH ?? './maps-snapshot.json';
 let latest;
 let interactiveQuote = false;
+let refreshing = false;
 let retryAt = 0;
 let consecutiveLimits = 0;
 
@@ -35,6 +59,7 @@ async function quote(lat, lon, target) {
     route.search = new URLSearchParams({
       mode:'routes', rtt:'taxi', rtext:`${lat},${lon}~${target.join(",")}`
     });
+    const browser = await getBrowser();
     page = await browser.newPage({locale:'ru-RU'});
     const navigation = await page.goto(route.href, {waitUntil:'domcontentloaded', timeout:15000});
     if (navigation?.status() === 429) applyRateLimit(await navigation.headerValue('retry-after'));
@@ -66,7 +91,8 @@ async function quote(lat, lon, target) {
 async function refresh() {
   const started = Date.now();
   try {
-    if (started < retryAt) return;
+    if (started < retryAt || interactiveQuote) return;
+    refreshing = true;
     const sample = await quote(...origin, destination);
     await writeFile(snapshotPath + '.tmp', JSON.stringify(sample), {mode:0o600});
     await rename(snapshotPath + '.tmp', snapshotPath);
@@ -74,6 +100,7 @@ async function refresh() {
   } catch (error) {
     console.error('Maps sample failed:', error.message);
   } finally {
+    refreshing = false;
     setTimeout(refresh, Math.max(0, started + interval - Date.now(), retryAt - Date.now()));
   }
 }
@@ -97,7 +124,7 @@ createServer(async (request, response) => {
     response.setHeader('Retry-After', String(Math.ceil((retryAt - Date.now()) / 1000)));
     return send(503, {error:'Яндекс Карты временно ограничили запросы'});
   }
-  if (interactiveQuote) return send(429, {});
+  if (interactiveQuote || refreshing) return send(429, {});
   interactiveQuote = true;
   try {
     send(200, await quote(lat, lon, Math.abs(lat-destination[0])+Math.abs(lon-destination[1]) < .005 ? origin : destination));
