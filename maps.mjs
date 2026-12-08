@@ -11,7 +11,7 @@ const destination = [56.837238, 60.597888];
 const interval = 30_000;
 const snapshotPath = process.env.MAPS_SNAPSHOT_PATH ?? './maps-snapshot.json';
 let latest;
-let interactiveQuote = false;
+let quoteInProgress = false;
 let retryAt = 0;
 let consecutiveLimits = 0;
 
@@ -65,8 +65,12 @@ async function quote(lat, lon, target) {
 
 async function refresh() {
   const started = Date.now();
+  if (quoteInProgress || started < retryAt) {
+    setTimeout(refresh, Math.max(interval, retryAt - started));
+    return;
+  }
+  quoteInProgress = true;
   try {
-    if (started < retryAt) return;
     const sample = await quote(...origin, destination);
     await writeFile(snapshotPath + '.tmp', JSON.stringify(sample), {mode:0o600});
     await rename(snapshotPath + '.tmp', snapshotPath);
@@ -74,6 +78,7 @@ async function refresh() {
   } catch (error) {
     console.error('Maps sample failed:', error.message);
   } finally {
+    quoteInProgress = false;
     setTimeout(refresh, Math.max(0, started + interval - Date.now(), retryAt - Date.now()));
   }
 }
@@ -90,22 +95,26 @@ createServer(async (request, response) => {
   if (request.method !== 'GET' || url.pathname !== '/quote') return send(404, {});
   const lat = Number(url.searchParams.get('lat')), lon = Number(url.searchParams.get('lon'));
   if (!(lat >= 56.5 && lat <= 57.15 && lon >= 60.1 && lon <= 61.1)) return send(400, {});
-  if (Math.abs(lat - origin[0]) < 0.00001 && Math.abs(lon - origin[1]) < 0.00001) {
-    return latest ? send(200, latest) : send(503, {error:'Ожидаем первый замер'});
-  }
-  if (Date.now() < retryAt) {
+  function sendCooldown() {
     response.setHeader('Retry-After', String(Math.ceil((retryAt - Date.now()) / 1000)));
     return send(503, {error:'Яндекс Карты временно ограничили запросы'});
   }
-  if (interactiveQuote) return send(429, {});
-  interactiveQuote = true;
+  if (Math.abs(lat - origin[0]) < 0.00001 && Math.abs(lon - origin[1]) < 0.00001) {
+    if (latest) return send(200, latest);
+    if (Date.now() < retryAt) return sendCooldown();
+    return send(503, {error:'Ожидаем первый замер'});
+  }
+  if (Date.now() < retryAt) return sendCooldown();
+  if (quoteInProgress) return send(429, {});
+  quoteInProgress = true;
   try {
     send(200, await quote(lat, lon, Math.abs(lat-destination[0])+Math.abs(lon-destination[1]) < .005 ? origin : destination));
   } catch (error) {
     console.error('Interactive Maps sample failed:', error.message);
+    if (Date.now() < retryAt) return sendCooldown();
     send(502, {error:'Яндекс Карты не вернули цену'});
   } finally {
-    interactiveQuote = false;
+    quoteInProgress = false;
   }
 }).listen(Number(process.env.PORT ?? 8090), process.env.HOST ?? '0.0.0.0');
 
